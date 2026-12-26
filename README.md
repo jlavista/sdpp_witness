@@ -1,0 +1,95 @@
+# SDPP archive relay
+
+One read-only Cloudflare Worker for [SDPP](https://sdpp.net/). Ask for a domain
+and a **selector**, not a key file. The Worker queries Wayback, Arquivo.pt and
+Perma.cc in parallel. No database, signing key, archive account or API key is
+needed. This repository is independent of the signed-receipt pilot.
+
+```http
+GET /v1/witnesses?domain=verysimpleprovenance.org&selector=key1
+```
+
+The only lookup target for that example is
+`https://verysimpleprovenance.org/.well-known/sdpp/key1.txt`. The Worker sends
+the URL to the archives, never to the publisher. Use lowercase ASCII DNS names
+(punycode for international names). Full URLs, IP addresses, duplicate parameters
+and additional query fields are rejected. Never send a document, signature,
+document hash, private key or password.
+
+## Browser use
+
+Replace `YOUR-SUBDOMAIN` with your Cloudflare Workers subdomain.
+
+```js
+const base = 'https://sdpp-witness.YOUR-SUBDOMAIN.workers.dev';
+const params = new URLSearchParams({ domain: 'verysimpleprovenance.org', selector: 'key1' });
+const res = await fetch(`${base}/v1/witnesses?${params}`, {
+  credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
+});
+if (!res.ok) throw new Error(`Archive relay: HTTP ${res.status}`);
+const { witnesses } = await res.json();
+for (const { id, status, captures, links } of witnesses) {
+  console.log(id, status, captures, links);
+}
+```
+
+`GET /` returns an example request. The API supports cross-origin GETs and
+OPTIONS. HTTP 200 means the lookup finished, **not** that a key was verified.
+The response contains `domain`, `selector`, `url`, `relayed: true` and
+`witnesses` in the order `ia`, `arquivo`, `perma`. Each answer has a `status`,
+`captures`, `links`, `cached` and, when consulted, `checkedAt`.
+
+| Status | Meaning |
+| --- | --- |
+| `ok` | At least one raw key record was retrieved. |
+| `metadata_only` | Perma TimeMap links and creation dates only. These are not key observations. |
+| `not_found` | No eligible entries were listed for the requested URL. |
+| `partial` | Some records were retrieved, but another replay failed. See `errors`. |
+| `invalid_response` | Invalid or oversized response, mismatched replay, or redirect. |
+| `timeout`, `unavailable`, `rate_limited` | No usable result from this service. A retry delay, if supplied, is in seconds. |
+
+Wayback and Arquivo captures include `capturedAt`, `originalUrl`, `originalStatus`,
+`replayUrl` and `record`. The relay checks the exact original HTTPS URL, original
+and replay status 200, visible replay metadata, and SDPP key-record syntax.
+It removes at most one final LF. Retirement dates and revocation records are
+preserved. Perma `links` contain only `url` and `createdAt`. No arbitrary links
+from a response are followed. The SDPP parsing and CDX profiles are adapted from
+[SDPP Preview 7](https://github.com/jlavista/SDPP/tree/e2af077ed17a4d53ad48e4ea0d159035f40b435d/web).
+
+The relay can see the caller's address, the domain and the selector. The
+archives receive the public key URL. A relay can change or omit results:
+label these as relayed responses, not independent proof. Verify the document
+and live DNS separately. Never override revocation or infer continuous
+publication from a sampled history.
+
+## Limits
+
+- 20 seconds per service, including index and replays. Maximum 64 KiB per
+  index and 256 bytes per replay. At most eight newest distinct captures per
+  archive; `truncated: true` indicates additional entries. Do not infer a
+  complete history from a truncated or partial answer.
+- Successful results are cached for five minutes per service and location;
+  misses for one minute. Failures are not cached. A provider's HTTP 429
+  pauses fresh lookups for that provider in the current Worker instance.
+- The configured Cloudflare rate limiter allows 30 lookups per client IP per
+  minute per location. A local limit returns HTTP 429. Invalid input returns
+  400, unknown paths 404 and unsupported methods 405.
+
+## Development and Cloudflare deployment
+
+Use Node.js 24 and npm. Run `npm ci`, `npm run build` (type checks and offline
+tests), then `npm run dev` for the local Worker. The GitHub check also runs
+`npx wrangler deploy --dry-run`.
+
+For [automatic deployments from GitHub](https://developers.cloudflare.com/workers/ci-cd/builds/):
+
+1. In [Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages),
+   choose **Create application > GitHub**. Grant access to `jlavista/sdpp_witness`
+   (underscore), not the similarly named receipt project.
+2. Set the Worker name to `sdpp-witness` (hyphen), production branch `main`,
+   root directory the repository root, build command `npm run build`, deploy
+   command `npx wrangler deploy` and build variable `NODE_VERSION=24`.
+3. Select **Save and Deploy**, then open the example path on the generated
+   `workers.dev` address. For an existing Worker use **Settings > Builds >
+   Connect** instead. Check real archive responses from the deployed Worker:
+   archive coverage, access rules and rate limits vary by network.

@@ -1,0 +1,21 @@
+{
+  "name": "sdpp-witness",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "BSD-3-Clause",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --experimental-strip-types --test test/*.test.mjs",
+    "build": "tsc --noEmit && npm test",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261217.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.176.0"
+  }
+}

@@ -1,0 +1,192 @@
+// SDPP Preview 7 CDX and raw replay profiles (web/witness.ts). No DNS or document verdicts here.
+export const providers = ['ia', 'arquivo', 'perma'] as const;
+export type Provider = typeof providers[number];
+type Index = Exclude<Provider, 'perma'>;
+type Failure = 'unavailable' | 'timeout' | 'rate_limited' | 'invalid_response';
+type Capture = { capturedAt: string; originalUrl: string; originalStatus: 200; replayUrl: string; record: string };
+type Link = { createdAt: string; url: string };
+
+export interface Answer {
+  id: Provider;
+  checkedAt: string;
+  status: 'ok' | 'not_found' | 'metadata_only' | 'partial' | Failure;
+  captures: Capture[];
+  links: Link[];
+  truncated?: boolean;
+  errors?: { reason: Failure; httpStatus?: number; replayUrl?: string }[];
+  retryAfter?: number;
+}
+
+const indexes = { ia: 'https://web.archive.org/cdx/search/cdx', arquivo: 'https://arquivo.pt/wayback/cdx' };
+const replays = { ia: 'https://web.archive.org/web/', arquivo: 'https://arquivo.pt/noFrame/replay/' };
+const maxCaptures = 8;
+const maxIndexBytes = 65536;
+const keyRecord = /^v=SDPP1; a=[a-z][a-z0-9-]{0,31}; ph=(?:([A-Za-z0-9+/]{86}==)(?:; na=(0|[1-9][0-9]{0,11}))?)?$/;
+
+class ArchiveError extends Error {
+  reason: Failure | 'not_found';
+  httpStatus?: number;
+  retryAfter?: number;
+
+  constructor(reason: Failure | 'not_found', httpStatus?: number, retryAfter?: number) {
+    super(reason);
+    this.reason = reason;
+    this.httpStatus = httpStatus;
+    this.retryAfter = retryAfter;
+  }
+}
+
+function invalid(): never {
+  throw new ArchiveError('invalid_response');
+}
+
+function parseJSON(text: string) {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) invalid();
+    throw error;
+  }
+}
+
+async function read(url: string, signal: AbortSignal, replay?: { original: string; at: string }): Promise<string> {
+  const response = await fetch(url, {
+    redirect: 'manual', signal, cache: 'no-store',
+    headers: {
+      'Accept-Encoding': 'identity',
+      'User-Agent': 'SDPP archive relay/0.1 (+https://github.com/jlavista/sdpp_witness)',
+    },
+  });
+  const { status, headers } = response;
+  if (status !== 200 || response.redirected || !response.body) {
+    await response.body?.cancel();
+    if (status === 429) {
+      const raw = headers.get('Retry-After') ?? '';
+      const delay = /^\d{1,9}$/.test(raw) ? Number(raw) : Math.ceil((Date.parse(raw) - Date.now()) / 1000);
+      throw new ArchiveError('rate_limited', status, Number.isFinite(delay) ? Math.max(1, delay) : 60);
+    }
+    if (status === 404 && url.startsWith('https://perma.cc/timemap/json/') && headers.get('X-Memento-Count') === '0') {
+      throw new ArchiveError('not_found', 404);
+    }
+    throw new ArchiveError(status >= 300 && status < 400 ? 'invalid_response' : 'unavailable', status);
+  }
+  if (replay) {
+    const date = headers.get('Memento-Datetime');
+    const original = headers.get('Link')?.match(/<([^>]+)>\s*;\s*rel="?original"?(?:\s*[,;]|$)/i);
+    if (headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/plain' ||
+        (date !== null && Date.parse(date) !== Date.parse(replay.at)) ||
+        (original && original[1] !== replay.original)) {
+      await response.body.cancel();
+      invalid();
+    }
+  }
+  const bytes = new Uint8Array(replay ? 256 : maxIndexBytes);
+  const reader = response.body.getReader();
+  let n = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (n + value.length > bytes.length) {
+      await reader.cancel();
+      invalid();
+    }
+    bytes.set(value, n);
+    n += value.length;
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, n));
+  } catch (error) {
+    if (error instanceof TypeError) invalid();
+    throw error;
+  }
+}
+
+function dates(id: Index, target: string, text: string, now: number) {
+  const stamps = new Map<string, string>();
+  function add(stamp: unknown, url: unknown, status: unknown) {
+    if (typeof stamp !== 'string' || typeof url !== 'string' || status == null) invalid();
+    if (url !== target || (status !== '200' && status !== 200)) return;
+    if (!/^\d{14}$/.test(stamp)) invalid();
+    const iso = `${stamp.slice(0, 4)}-${stamp.slice(4, 6)}-${stamp.slice(6, 8)}T${stamp.slice(8, 10)}:${stamp.slice(10, 12)}:${stamp.slice(12, 14)}.000Z`;
+    const at = Date.parse(iso);
+    if (!Number.isFinite(at) || at < 0 || at > now || new Date(at).toISOString() !== iso) invalid();
+    stamps.set(stamp, iso);
+  }
+  if (id === 'ia') {
+    const rows = parseJSON(text);
+    if (!Array.isArray(rows) || (rows.length && JSON.stringify(rows[0]) !== '["timestamp","original","statuscode","digest"]')) invalid();
+    for (const row of rows.slice(1)) {
+      if (!Array.isArray(row) || row.length !== 4) invalid();
+      add(row[0], row[1], row[2]);
+    }
+  } else {
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      const row = parseJSON(line);
+      add(row?.timestamp, row?.url, row?.status);
+    }
+  }
+  return [...stamps].sort(([a], [b]) => a < b ? 1 : a > b ? -1 : 0);
+}
+
+async function indexed(id: Index, url: string, answer: Answer, signal: AbortSignal, now: number) {
+  const params = new URLSearchParams({ url, output: 'json' });
+  params.set(id === 'ia' ? 'fl' : 'fields', id === 'ia' ? 'timestamp,original,statuscode,digest' : 'timestamp,url,status,digest');
+  params.set('filter', id === 'ia' ? 'statuscode:200' : '=status:200');
+  const list = dates(id, url, await read(`${indexes[id]}?${params}`, signal), now);
+  if (list.length > maxCaptures) answer.truncated = true;
+  for (const [stamp, capturedAt] of list.slice(0, maxCaptures)) {
+    const replayUrl = `${replays[id]}${stamp}id_/${url}`;
+    try {
+      const body = await read(replayUrl, signal, { original: url, at: capturedAt });
+      const record = body.endsWith('\n') ? body.slice(0, -1) : body;
+      const match = keyRecord.exec(record);
+      if (!match || (match[1] && btoa(atob(match[1])) !== match[1]) || Number(match[2] ?? 0) > 253402300799) invalid();
+      answer.captures.push({ capturedAt, originalUrl: url, originalStatus: 200, replayUrl, record });
+    } catch (error) {
+      if (!(error instanceof ArchiveError) || error.reason === 'not_found') throw error;
+      (answer.errors ??= []).push({ reason: error.reason, httpStatus: error.httpStatus, replayUrl });
+      if (error.reason !== 'invalid_response') {
+        if (error.retryAfter) answer.retryAfter = error.retryAfter;
+        answer.status = answer.captures.length ? 'partial' : error.reason;
+        return;
+      }
+    }
+  }
+  if (answer.errors) answer.status = answer.captures.length ? 'partial' : 'invalid_response';
+  else if (answer.captures.length) answer.status = 'ok';
+}
+
+async function perma(url: string, answer: Answer, signal: AbortSignal, now: number) {
+  const map = parseJSON(await read(`https://perma.cc/timemap/json/${url}`, signal));
+  if (map?.original_uri !== url || !Array.isArray(map.mementos?.list)) invalid();
+  // A TimeMap lists links, not evidence of what was fetched or whether a user supplied it.
+  const links = new Map<string, Link>();
+  for (const item of map.mementos.list) {
+    if (typeof item?.uri !== 'string' || !/^https:\/\/perma\.cc\/[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(item.uri) ||
+        typeof item.datetime !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(item.datetime)) invalid();
+    const at = Date.parse(item.datetime);
+    if (!Number.isFinite(at) || at < 0 || at > now || new Date(at).toISOString().slice(0, 19) !== item.datetime.slice(0, 19)) invalid();
+    links.set(item.uri, { url: item.uri, createdAt: new Date(at).toISOString() });
+  }
+  answer.links = [...links.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, maxCaptures);
+  if (links.size > maxCaptures) answer.truncated = true;
+  if (links.size) answer.status = 'metadata_only';
+}
+
+export async function collect(id: Provider, url: string, signal: AbortSignal): Promise<Answer> {
+  const now = Date.now();
+  const answer: Answer = { id, checkedAt: new Date(now).toISOString(), status: 'not_found', captures: [], links: [] };
+  try {
+    if (id === 'perma') await perma(url, answer, signal, now);
+    else await indexed(id, url, answer, signal, now);
+  } catch (error) {
+    if (!(error instanceof ArchiveError || error instanceof TypeError || error instanceof DOMException || signal.aborted)) throw error;
+    const failure = error instanceof ArchiveError ? error : new ArchiveError(signal.aborted ? 'timeout' : 'unavailable');
+    if (failure.reason === 'not_found') return answer;
+    (answer.errors ??= []).push({ reason: failure.reason, httpStatus: failure.httpStatus });
+    if (failure.retryAfter) answer.retryAfter = failure.retryAfter;
+    answer.status = answer.captures.length ? 'partial' : failure.reason;
+  }
+  return answer;
+}
