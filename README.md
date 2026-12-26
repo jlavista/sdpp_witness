@@ -5,6 +5,8 @@ and a **selector**, not a key file. The Worker queries Wayback, Arquivo.pt and
 Perma.cc in parallel. No database, signing key, archive account or API key is
 needed. This repository is independent of the signed-receipt pilot.
 
+[Try the live lookup for `verysimpleprovenance.org` / `key1`](https://sdpp-witness.ialavista.workers.dev/v1/witnesses?domain=verysimpleprovenance.org&selector=key1)
+
 ```http
 GET /v1/witnesses?domain=verysimpleprovenance.org&selector=key1
 ```
@@ -18,10 +20,8 @@ document hash, private key or password.
 
 ## Browser use
 
-Replace `YOUR-SUBDOMAIN` with your Cloudflare Workers subdomain.
-
 ```js
-const base = 'https://sdpp-witness.YOUR-SUBDOMAIN.workers.dev';
+const base = 'https://sdpp-witness.ialavista.workers.dev';
 const params = new URLSearchParams({ domain: 'verysimpleprovenance.org', selector: 'key1' });
 const res = await fetch(`${base}/v1/witnesses?${params}`, {
   credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
@@ -84,12 +84,11 @@ tests), then `npm run dev` for the local Worker. The GitHub check also runs
 For [automatic deployments from GitHub](https://developers.cloudflare.com/workers/ci-cd/builds/):
 
 1. In [Workers & Pages](https://dash.cloudflare.com/?to=/:account/workers-and-pages),
-   choose **Create application > GitHub**. Grant access to `jlavista/sdpp_witness`
-   (underscore), not the similarly named receipt project.
-2. Set the Worker name to `sdpp-witness` (hyphen), production branch `main`,
-   root directory the repository root, build command `npm run build`, deploy
-   command `npx wrangler deploy` and build variable `NODE_VERSION=24`.
-3. Select **Save and Deploy**, then open the example path on the generated
-   `workers.dev` address. For an existing Worker use **Settings > Builds >
-   Connect** instead. Check real archive responses from the deployed Worker:
-   archive coverage, access rules and rate limits vary by network.
+   open the existing `sdpp-witness` Worker and choose **Settings > Builds >
+   Connect > GitHub**. Grant the Cloudflare Workers & Pages app access only to
+   `jlavista/sdpp_witness` (underscore), not the similarly named receipt project.
+2. Use branch `main`, the repository root, build command `npm run build` and
+   deploy command `npx wrangler deploy`. Use Cloudflare's generated build token.
+3. Save the connection. After a push to `main`, check the commit in Cloudflare's
+   build history and open the live lookup above. Archive coverage, access rules
+   and rate limits vary by network.
