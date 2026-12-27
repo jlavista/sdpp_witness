@@ -2,8 +2,9 @@
 
 One read-only Cloudflare Worker for [SDPP](https://sdpp.net/). Ask for a domain
 and a **selector**, not a key file. The Worker queries Wayback, Arquivo.pt and
-Perma.cc in parallel. No database, signing key, archive account or API key is
-needed. This repository is independent of the signed-receipt pilot.
+Perma.cc in parallel. Clients need no credentials. An optional server-side
+Perma API key enables reading the newest public archive. This repository is
+independent of the signed-receipt pilot.
 
 [Try the live lookup for `verysimpleprovenance.org` / `key1`](https://sdpp-witness.ialavista.workers.dev/v1/witnesses?domain=verysimpleprovenance.org&selector=key1)
 
@@ -42,7 +43,7 @@ The response contains `domain`, `selector`, `url`, `relayed: true` and
 | Status | Meaning |
 | --- | --- |
 | `ok` | At least one raw key record was retrieved. |
-| `metadata_only` | Perma TimeMap links and creation dates only. These are not key observations. |
+| `metadata_only` | Perma links are informational under the v1 policy, even if the Worker retrieved the archived text. |
 | `not_found` | No eligible entries were listed for the requested URL. |
 | `partial` | Some records were retrieved, but another replay failed. See `errors`. |
 | `invalid_response` | Invalid or oversized response, mismatched replay, or redirect. |
@@ -52,9 +53,28 @@ Wayback and Arquivo captures include `capturedAt`, `originalUrl`, `originalStatu
 `replayUrl` and `record`. The relay checks the exact original HTTPS URL, original
 and replay status 200, visible replay metadata, and SDPP key-record syntax.
 It removes at most one final LF. Retirement dates and revocation records are
-preserved. Perma `links` contain only `url` and `createdAt`. No arbitrary links
-from a response are followed. The SDPP parsing and CDX profiles are adapted from
+preserved. No arbitrary links from a response are followed. The SDPP parsing
+and CDX profiles are adapted from
 [SDPP Preview 7](https://github.com/jlavista/SDPP/tree/e2af077ed17a4d53ad48e4ea0d159035f40b435d/web).
+
+### Perma.cc
+
+The Worker uses the public TimeMap for discovery. Each link retains `url` and
+`createdAt`. With the `PERMA_API_KEY` Worker secret, the newest link can also
+contain `archivedRecord: { capturedAt, record }`. `capturedAt` comes from the
+WARC response, not the time the link was created. For compatibility with the
+current browser and SDPP witness profile, Perma's `captures` remains empty.
+Do not count this optional field as an independent verification verdict.
+
+The Worker makes at most two authenticated GETs, to the [Perma API](https://api.perma.cc/)
+for that public GUID and its WARC download. It never lists account archives,
+follows redirects, or sends credentials to the public viewer. It requires an
+active public record for the exact URL, a successful non-uploaded primary
+capture and a single matching HTTP 200 text response. It accepts at most
+256 KiB compressed, 512 KiB expanded, 64 WARC records and 256 key bytes.
+Only the key line and capture date are added, never the archive or account
+metadata. Unavailable, unauthorized or malformed downloads leave the public
+links intact and report an error. Access depends on the Perma account.
 
 The relay can see the caller's address, the domain and the selector. The
 archives receive the public key URL. A relay can change or omit results:
@@ -80,6 +100,11 @@ publication from a sampled history.
 Use Node.js 24 and npm. Run `npm ci`, `npm run build` (type checks and offline
 tests), then `npm run dev` for the local Worker. The GitHub check also runs
 `npx wrangler deploy --dry-run`.
+
+For authenticated Perma access, run `npx wrangler secret put PERMA_API_KEY`
+on the target Worker and enter the key at the prompt. Never put it in a URL,
+browser, Wrangler configuration or Git. Without the secret the Worker uses
+public TimeMap links only.
 
 For [automatic deployments from GitHub](https://developers.cloudflare.com/workers/ci-cd/builds/):
 

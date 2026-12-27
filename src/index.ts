@@ -1,6 +1,6 @@
 import { collect, providers, type Answer, type Provider } from './archives.ts';
 
-interface Env { LOOKUPS: RateLimit }
+interface Env { LOOKUPS: RateLimit; PERMA_API_KEY?: string }
 
 const endpoint = '/v1/witnesses';
 const headers = {
@@ -26,8 +26,9 @@ function valid(domain: string, selector: string) {
   }
 }
 
-async function lookup(id: Provider, target: string, origin: string, ctx: ExecutionContext) {
-  const key = `${origin}/_cache/v1/${id}?url=${encodeURIComponent(target)}`;
+async function lookup(id: Provider, target: string, origin: string, ctx: ExecutionContext, permaKey?: string) {
+  const cacheId = permaKey ? 'perma-archive' : id;
+  const key = `${origin}/_cache/v1/${cacheId}?url=${encodeURIComponent(target)}`;
   const cache = caches.default;
   const hit = await cache.match(key).catch(() => {
     console.warn('Archive cache read failed', id);
@@ -38,10 +39,10 @@ async function lookup(id: Provider, target: string, origin: string, ctx: Executi
   if (remaining > 0) {
     return { id, status: 'rate_limited', retryAfter: Math.ceil(remaining / 1000), cached: false, captures: [], links: [] };
   }
-  const answer = await collect(id, target, AbortSignal.timeout(20000));
+  const answer = await collect(id, target, AbortSignal.timeout(20000), permaKey);
   if (answer.retryAfter) retryAt.set(id, Date.now() + answer.retryAfter * 1000);
   const ttl = answer.status === 'not_found' ? 60 : ['ok', 'metadata_only'].includes(answer.status) ? 300 : 0;
-  if (ttl) {
+  if (ttl && !answer.errors) {
     const response = Response.json(answer, { headers: { 'Cache-Control': `public, max-age=${ttl}` } });
     ctx.waitUntil(cache.put(key, response).catch(() => console.warn('Archive cache write failed', id)));
   }
@@ -71,7 +72,7 @@ export default {
       return Response.json({ error: 'Too many lookups' }, { status: 429, headers: { ...headers, 'Retry-After': '60' } });
     }
     const url = `https://${domain}/.well-known/sdpp/${selector}.txt`;
-    const witnesses = await Promise.all(providers.map(id => lookup(id, url, origin, ctx)));
+    const witnesses = await Promise.all(providers.map(id => lookup(id, url, origin, ctx, id === 'perma' ? env.PERMA_API_KEY : undefined)));
     return Response.json({ domain, selector, url, relayed: true, witnesses }, { headers });
   },
 } satisfies ExportedHandler<Env>;

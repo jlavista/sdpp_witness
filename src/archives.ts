@@ -1,10 +1,12 @@
 // SDPP Preview 7 CDX and raw replay profiles (web/witness.ts). No DNS or document verdicts here.
+import { InvalidArchive, readKeyResponse } from './warc.ts';
+
 export const providers = ['ia', 'arquivo', 'perma'] as const;
 export type Provider = typeof providers[number];
 type Index = Exclude<Provider, 'perma'>;
 type Failure = 'unavailable' | 'timeout' | 'rate_limited' | 'invalid_response';
 type Capture = { capturedAt: string; originalUrl: string; originalStatus: 200; replayUrl: string; record: string };
-type Link = { createdAt: string; url: string };
+type Link = { createdAt: string; url: string; archivedRecord?: { capturedAt: string; record: string } };
 
 export interface Answer {
   id: Provider;
@@ -49,12 +51,14 @@ function parseJSON(text: string) {
   }
 }
 
-async function read(url: string, signal: AbortSignal, replay?: { original: string; at: string }): Promise<string> {
+async function request(url: string, signal: AbortSignal, apiKey?: string) {
+  if (apiKey && !/^https:\/\/api\.perma\.cc\/v1\/archives\/[A-Z0-9]{4}-[A-Z0-9]{4}\/(?:download)?$/.test(url)) invalid();
   const response = await fetch(url, {
     redirect: 'manual', signal, cache: 'no-store',
     headers: {
       'Accept-Encoding': 'identity',
       'User-Agent': 'SDPP archive relay/0.1 (+https://github.com/jlavista/sdpp_witness)',
+      ...(apiKey ? { Authorization: `ApiKey ${apiKey}` } : {}),
     },
   });
   const { status, headers } = response;
@@ -70,18 +74,27 @@ async function read(url: string, signal: AbortSignal, replay?: { original: strin
     }
     throw new ArchiveError(status >= 300 && status < 400 ? 'invalid_response' : 'unavailable', status);
   }
+  return { headers, body: response.body };
+}
+
+async function read(url: string, signal: AbortSignal, replay?: { original: string; at: string }): Promise<string> {
+  const { headers, body } = await request(url, signal);
   if (replay) {
     const date = headers.get('Memento-Datetime');
     const original = headers.get('Link')?.match(/<([^>]+)>\s*;\s*rel="?original"?(?:\s*[,;]|$)/i);
     if (headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/plain' ||
         (date !== null && Date.parse(date) !== Date.parse(replay.at)) ||
         (original && original[1] !== replay.original)) {
-      await response.body.cancel();
+      await body.cancel();
       invalid();
     }
   }
-  const bytes = new Uint8Array(replay ? 256 : maxIndexBytes);
-  const reader = response.body.getReader();
+  return decode(await bounded(body, replay ? 256 : maxIndexBytes));
+}
+
+async function bounded(body: ReadableStream<Uint8Array>, limit: number) {
+  const bytes = new Uint8Array(limit);
+  const reader = body.getReader();
   let n = 0;
   for (;;) {
     const { value, done } = await reader.read();
@@ -93,12 +106,23 @@ async function read(url: string, signal: AbortSignal, replay?: { original: strin
     bytes.set(value, n);
     n += value.length;
   }
+  return bytes.subarray(0, n);
+}
+
+function decode(bytes: Uint8Array) {
   try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, n));
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
   } catch (error) {
     if (error instanceof TypeError) invalid();
     throw error;
   }
+}
+
+function parseRecord(body: string) {
+  const record = body.endsWith('\n') ? body.slice(0, -1) : body;
+  const match = keyRecord.exec(record);
+  if (!match || (match[1] && btoa(atob(match[1])) !== match[1]) || Number(match[2] ?? 0) > 253402300799) invalid();
+  return record;
 }
 
 function dates(id: Index, target: string, text: string, now: number) {
@@ -139,9 +163,7 @@ async function indexed(id: Index, url: string, answer: Answer, signal: AbortSign
     const replayUrl = `${replays[id]}${stamp}id_/${url}`;
     try {
       const body = await read(replayUrl, signal, { original: url, at: capturedAt });
-      const record = body.endsWith('\n') ? body.slice(0, -1) : body;
-      const match = keyRecord.exec(record);
-      if (!match || (match[1] && btoa(atob(match[1])) !== match[1]) || Number(match[2] ?? 0) > 253402300799) invalid();
+      const record = parseRecord(body);
       answer.captures.push({ capturedAt, originalUrl: url, originalStatus: 200, replayUrl, record });
     } catch (error) {
       if (!(error instanceof ArchiveError) || error.reason === 'not_found') throw error;
@@ -174,19 +196,53 @@ async function perma(url: string, answer: Answer, signal: AbortSignal, now: numb
   if (links.size) answer.status = 'metadata_only';
 }
 
-export async function collect(id: Provider, url: string, signal: AbortSignal): Promise<Answer> {
+async function permaRecord(link: Link, target: string, signal: AbortSignal, now: number, apiKey: string) {
+  // Only look up a public TimeMap GUID. Never list the account or follow a supplied download URL.
+  const guid = link.url.slice('https://perma.cc/'.length);
+  const endpoint = `https://api.perma.cc/v1/archives/${guid}/`;
+  const info = await request(endpoint, signal, apiKey);
+  if (info.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+    await info.body.cancel();
+    invalid();
+  }
+  const archive = parseJSON(decode(await bounded(info.body, maxIndexBytes)));
+  if (archive?.guid !== guid || archive.url !== target || archive.is_private !== false || archive.user_deleted !== false ||
+      archive.is_unlisted === true || typeof archive.creation_timestamp !== 'string' ||
+      Date.parse(archive.creation_timestamp) !== Date.parse(link.createdAt) || !Array.isArray(archive.captures)) invalid();
+  const primary = archive.captures.filter((c: { role?: unknown } | null) => c?.role === 'primary');
+  if (primary.length !== 1 || primary[0].url !== target || primary[0].status !== 'success' ||
+      primary[0].record_type !== 'response' || primary[0].user_upload !== false ||
+      typeof primary[0].content_type !== 'string' || primary[0].content_type.split(';')[0].trim().toLowerCase() !== 'text/plain') invalid();
+
+  const download = await request(`${endpoint}download`, signal, apiKey);
+  const type = download.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+  if (type !== 'application/gzip' && type !== 'application/x-gzip' && type !== 'application/octet-stream') {
+    await download.body.cancel();
+    invalid();
+  }
+  const warc = await bounded(download.body, 256 * 1024);
+  const { capturedAt, bytes } = readKeyResponse(warc, target, link.createdAt, now);
+  return { capturedAt, record: parseRecord(decode(bytes)) };
+}
+
+export async function collect(id: Provider, url: string, signal: AbortSignal, permaKey?: string): Promise<Answer> {
   const now = Date.now();
   const answer: Answer = { id, checkedAt: new Date(now).toISOString(), status: 'not_found', captures: [], links: [] };
   try {
-    if (id === 'perma') await perma(url, answer, signal, now);
-    else await indexed(id, url, answer, signal, now);
+    if (id === 'perma') {
+      await perma(url, answer, signal, now);
+      const latest = answer.links[0];
+      if (latest && permaKey) latest.archivedRecord = await permaRecord(latest, url, signal, now, permaKey);
+    } else await indexed(id, url, answer, signal, now);
   } catch (error) {
-    if (!(error instanceof ArchiveError || error instanceof TypeError || error instanceof DOMException || signal.aborted)) throw error;
-    const failure = error instanceof ArchiveError ? error : new ArchiveError(signal.aborted ? 'timeout' : 'unavailable');
+    if (!(error instanceof ArchiveError || error instanceof InvalidArchive || error instanceof TypeError ||
+          error instanceof DOMException || signal.aborted)) throw error;
+    const failure = error instanceof ArchiveError ? error :
+      new ArchiveError(signal.aborted ? 'timeout' : error instanceof InvalidArchive ? 'invalid_response' : 'unavailable');
     if (failure.reason === 'not_found') return answer;
     (answer.errors ??= []).push({ reason: failure.reason, httpStatus: failure.httpStatus });
     if (failure.retryAfter) answer.retryAfter = failure.retryAfter;
-    answer.status = answer.captures.length ? 'partial' : failure.reason;
+    if (!answer.links.length) answer.status = answer.captures.length ? 'partial' : failure.reason;
   }
   return answer;
 }

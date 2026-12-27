@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { gzipSync } from 'node:zlib';
 import worker from '../src/index.ts';
 import { collect } from '../src/archives.ts';
 
@@ -13,7 +14,7 @@ const ia = (...rows) => Response.json([['timestamp', 'original', 'statuscode', '
 const row = (date = stamp, url = original, code = '200') => [date, url, code, '-'];
 const replay = (body = record, headers = {}) => new Response(body, { headers: { 'Content-Type': 'text/plain', ...headers } });
 
-function service(t, fetcher, allowed = true) {
+function service(t, fetcher, allowed = true, permaKey) {
   const store = new Map();
   const pending = [];
   const previous = globalThis.caches;
@@ -28,7 +29,7 @@ function service(t, fetcher, allowed = true) {
   t.mock.method(globalThis, 'fetch', fetcher);
   return async (suffix = query, method = 'GET') => {
     const req = new Request(endpoint + suffix, { method, headers: { Origin: 'https://sdpp.net', Cookie: 'not-forwarded' } });
-    const response = await worker.fetch(req, { LOOKUPS: { limit: async () => ({ success: allowed }) } },
+    const response = await worker.fetch(req, { LOOKUPS: { limit: async () => ({ success: allowed }) }, PERMA_API_KEY: permaKey },
       { waitUntil: promise => pending.push(promise) });
     await Promise.all(pending);
     return response;
@@ -150,6 +151,88 @@ test('invalid indexes and unsafe Perma metadata never count as records', async t
     const a = await collect(id, original, new AbortController().signal);
     assert.equal(a.status, 'invalid_response');
     assert.deepEqual([a.captures, a.links], [[], []]);
+    stub.mock.restore();
+  }
+});
+
+const permaUrl = 'https://perma.cc/AB12-CD34';
+const permaApi = 'https://api.perma.cc/v1/archives/AB12-CD34/';
+const createdAt = '2025-01-02T03:04:05.688Z';
+const capturedAt = '2025-01-02T03:04:11.203Z';
+const timeMap = () => Response.json({ original_uri: original, mementos: { list: [{ uri: permaUrl, datetime: createdAt }] } });
+const primary = { role: 'primary', status: 'success', url: original, record_type: 'response', content_type: 'text/plain', user_upload: false };
+const archive = overrides => Response.json({
+  guid: 'AB12-CD34', url: original, is_private: false, user_deleted: false, creation_timestamp: '2025-01-02T03:04:05.688364Z',
+  captures: [primary], notes: 'not for clients', warc_download_url: 'https://other.example/never-follow', ...overrides,
+});
+
+function member({ url = original, body = record + '\n', status = 200, date = capturedAt, extra = '' } = {}) {
+  const message = `HTTP/1.1 ${status} OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+  return gzipSync(`WARC/1.1\r\nWARC-Target-URI: ${url}\r\nWARC-Date: ${date}\r\nWARC-Type: response\r\n${extra}` +
+    `Content-Type: application/http; msgtype=response\r\nContent-Length: ${message.length}\r\n\r\n${message}\r\n\r\n`);
+}
+const warc = (...members) => new Response(Buffer.concat(members), { headers: { 'Content-Type': 'application/gzip' } });
+
+test('server-only Perma key reads a public WARC, preserves v1 links and caches no account data', async t => {
+  const contacts = [];
+  const call = service(t, async (url, init) => {
+    contacts.push(url);
+    const headers = new Headers(init.headers);
+    assert.equal(init.method ?? 'GET', 'GET');
+    assert.equal(init.redirect, 'manual');
+    assert.equal(headers.get('cookie'), null);
+    assert.equal(headers.get('authorization'), url.startsWith(permaApi) ? 'ApiKey fixture-only' : null);
+    if (url.startsWith('https://web.archive.org/')) return ia();
+    if (url.startsWith('https://arquivo.pt/')) return new Response('');
+    if (url === `https://perma.cc/timemap/json/${original}`) return timeMap();
+    if (url === permaApi) return archive();
+    if (url === permaApi + 'download') return warc(member({ url: 'https://other.example/' }), member(), member({ url: 'https://example.org/favicon.ico' }));
+    assert.fail('Unexpected request');
+  }, true, 'fixture-only');
+  for (const cached of [false, true]) {
+    const response = await (await call()).json();
+    assert.doesNotMatch(JSON.stringify(response), /fixture-only|not for clients|other\.example/);
+    const perma = response.witnesses[2];
+    assert.equal(perma.status, 'metadata_only');
+    assert.equal(perma.cached, cached);
+    assert.deepEqual(perma.captures, []);
+    assert.deepEqual(perma.links, [{ url: permaUrl, createdAt, archivedRecord: { capturedAt, record } }]);
+  }
+  assert.equal(contacts.length, 5);
+});
+
+test('Perma refuses non-public, mismatched or uploaded records before any download', async t => {
+  for (const changed of [{ is_private: true }, { user_deleted: true }, { is_unlisted: true }, { guid: 'AB12-CD35' },
+    { url: original + '/' }, { creation_timestamp: capturedAt }, { captures: [] }, { captures: [primary, primary] },
+    ...[{ user_upload: true }, { user_upload: undefined }, { status: 'failed' }, { url: original + '/' },
+      { record_type: 'resource' }, { content_type: 'text/html' }].map(fields => ({ captures: [{ ...primary, ...fields }] }))]) {
+    const stub = t.mock.method(globalThis, 'fetch', async url => {
+      if (url === permaApi) return archive(changed);
+      if (url === `https://perma.cc/timemap/json/${original}`) return timeMap();
+      assert.fail('Ineligible archive downloaded');
+    });
+    const answer = await collect('perma', original, new AbortController().signal, 'fixture-only');
+    assert.deepEqual(answer.links, [{ url: permaUrl, createdAt }]);
+    assert.equal(answer.errors[0].reason, 'invalid_response');
+    stub.mock.restore();
+  }
+});
+
+test('bad or inaccessible Perma downloads leave just the public listing, not observations', async t => {
+  for (const bad of [Response.redirect('https://other.example/'), new Response('denied', { status: 403 }),
+    new Response('blocked', { status: 429 }), new Response('challenge'), warc(Buffer.from('bad gzip')),
+    warc(Buffer.alloc(256 * 1024 + 1)), warc(gzipSync(Buffer.alloc(512 * 1024 + 1))),
+    warc(member({ url: original + '/' })), warc(member(), member()), warc(member({ status: 302 })),
+    warc(member({ date: '2024-01-01T00:00:00Z' })), warc(member({ extra: 'WARC-Truncated: length\r\n' })),
+    warc(member({ body: record + '\r\n' })), warc(member({ body: 'x'.repeat(257) })), warc(member({ body: 'challenge' }))]) {
+    const responses = [timeMap(), archive(), bad];
+    const stub = t.mock.method(globalThis, 'fetch', async () => responses.shift());
+    const answer = await collect('perma', original, new AbortController().signal, 'fixture-only');
+    assert.equal(answer.status, 'metadata_only');
+    assert.deepEqual(answer.links, [{ url: permaUrl, createdAt }]);
+    assert.deepEqual(answer.captures, []);
+    assert.equal(answer.errors.length, 1);
+    if (bad.status === 429) assert.equal(answer.retryAfter, 60);
     stub.mock.restore();
   }
 });
