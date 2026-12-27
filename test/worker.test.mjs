@@ -193,12 +193,31 @@ test('server-only Perma key reads a public WARC, preserves v1 links and caches n
     const response = await (await call()).json();
     assert.doesNotMatch(JSON.stringify(response), /fixture-only|not for clients|other\.example/);
     const perma = response.witnesses[2];
-    assert.equal(perma.status, 'metadata_only');
+    assert.equal(perma.status, 'ok');
     assert.equal(perma.cached, cached);
-    assert.deepEqual(perma.captures, []);
+    assert.deepEqual(perma.captures, [{ capturedAt, record, originalUrl: original, originalStatus: 200,
+      replayUrl: permaUrl, source: 'perma-warc', userUpload: false }]);
     assert.deepEqual(perma.links, [{ url: permaUrl, createdAt, archivedRecord: { capturedAt, record } }]);
   }
   assert.equal(contacts.length, 5);
+});
+
+test('an inaccessible Perma entry does not hide another valid public capture', async t => {
+  const inaccessible = 'https://perma.cc/XY12-ZZ34';
+  const responses = [
+    Response.json({ original_uri: original, mementos: { list: [
+      { uri: permaUrl, datetime: createdAt }, { uri: inaccessible, datetime: '2025-02-01T00:00:00Z' },
+    ] } }),
+    new Response('not available', { status: 403 }), archive(), warc(member({ body: revoked })),
+  ];
+  t.mock.method(globalThis, 'fetch', async () => responses.shift());
+  const answer = await collect('perma', original, new AbortController().signal, 'fixture-only');
+  assert.equal(answer.status, 'partial');
+  assert.equal(answer.errors[0].replayUrl, inaccessible);
+  assert.equal(answer.captures.length, 1);
+  assert.equal(answer.captures[0].record, revoked);
+  assert.equal(answer.captures[0].replayUrl, permaUrl);
+  assert.equal(answer.links[0].archivedRecord, undefined);
 });
 
 test('Perma refuses non-public, mismatched or uploaded records before any download', async t => {

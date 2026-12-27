@@ -27,7 +27,7 @@ function valid(domain: string, selector: string) {
 }
 
 async function lookup(id: Provider, target: string, origin: string, ctx: ExecutionContext, permaKey?: string) {
-  const cacheId = permaKey ? 'perma-archive' : id;
+  const cacheId = permaKey ? 'perma-warc' : id;
   const key = `${origin}/_cache/v1/${cacheId}?url=${encodeURIComponent(target)}`;
   const cache = caches.default;
   const hit = await cache.match(key).catch(() => {

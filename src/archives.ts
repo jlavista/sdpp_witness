@@ -5,7 +5,8 @@ export const providers = ['ia', 'arquivo', 'perma'] as const;
 export type Provider = typeof providers[number];
 type Index = Exclude<Provider, 'perma'>;
 type Failure = 'unavailable' | 'timeout' | 'rate_limited' | 'invalid_response';
-type Capture = { capturedAt: string; originalUrl: string; originalStatus: 200; replayUrl: string; record: string };
+type Capture = { capturedAt: string; originalUrl: string; originalStatus: 200; replayUrl: string; record: string;
+  source?: 'perma-warc'; userUpload?: false };
 type Link = { createdAt: string; url: string; archivedRecord?: { capturedAt: string; record: string } };
 
 export interface Answer {
@@ -179,7 +180,7 @@ async function indexed(id: Index, url: string, answer: Answer, signal: AbortSign
   else if (answer.captures.length) answer.status = 'ok';
 }
 
-async function perma(url: string, answer: Answer, signal: AbortSignal, now: number) {
+async function perma(url: string, answer: Answer, signal: AbortSignal, now: number, apiKey?: string) {
   const map = parseJSON(await read(`https://perma.cc/timemap/json/${url}`, signal));
   if (map?.original_uri !== url || !Array.isArray(map.mementos?.list)) invalid();
   // A TimeMap lists links, not evidence of what was fetched or whether a user supplied it.
@@ -194,6 +195,23 @@ async function perma(url: string, answer: Answer, signal: AbortSignal, now: numb
   answer.links = [...links.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, maxCaptures);
   if (links.size > maxCaptures) answer.truncated = true;
   if (links.size) answer.status = 'metadata_only';
+  if (!apiKey) return;
+
+  for (const link of answer.links) {
+    try {
+      const archived = await permaRecord(link, url, signal, now, apiKey);
+      if (link === answer.links[0]) link.archivedRecord = archived;
+      answer.captures.push({ ...archived, originalUrl: url, originalStatus: 200, replayUrl: link.url,
+        source: 'perma-warc', userUpload: false });
+    } catch (error) {
+      if (error instanceof InvalidArchive) error = new ArchiveError('invalid_response');
+      if (!(error instanceof ArchiveError) || error.reason === 'not_found') throw error;
+      (answer.errors ??= []).push({ reason: error.reason, httpStatus: error.httpStatus, replayUrl: link.url });
+      if (error.retryAfter) answer.retryAfter = error.retryAfter;
+      if (error.reason !== 'invalid_response' && error.httpStatus !== 403 && error.httpStatus !== 404) break;
+    }
+  }
+  if (answer.captures.length) answer.status = answer.errors ? 'partial' : 'ok';
 }
 
 async function permaRecord(link: Link, target: string, signal: AbortSignal, now: number, apiKey: string) {
@@ -229,20 +247,15 @@ export async function collect(id: Provider, url: string, signal: AbortSignal, pe
   const now = Date.now();
   const answer: Answer = { id, checkedAt: new Date(now).toISOString(), status: 'not_found', captures: [], links: [] };
   try {
-    if (id === 'perma') {
-      await perma(url, answer, signal, now);
-      const latest = answer.links[0];
-      if (latest && permaKey) latest.archivedRecord = await permaRecord(latest, url, signal, now, permaKey);
-    } else await indexed(id, url, answer, signal, now);
+    if (id === 'perma') await perma(url, answer, signal, now, permaKey);
+    else await indexed(id, url, answer, signal, now);
   } catch (error) {
-    if (!(error instanceof ArchiveError || error instanceof InvalidArchive || error instanceof TypeError ||
-          error instanceof DOMException || signal.aborted)) throw error;
-    const failure = error instanceof ArchiveError ? error :
-      new ArchiveError(signal.aborted ? 'timeout' : error instanceof InvalidArchive ? 'invalid_response' : 'unavailable');
+    if (!(error instanceof ArchiveError || error instanceof TypeError || error instanceof DOMException || signal.aborted)) throw error;
+    const failure = error instanceof ArchiveError ? error : new ArchiveError(signal.aborted ? 'timeout' : 'unavailable');
     if (failure.reason === 'not_found') return answer;
     (answer.errors ??= []).push({ reason: failure.reason, httpStatus: failure.httpStatus });
     if (failure.retryAfter) answer.retryAfter = failure.retryAfter;
-    if (!answer.links.length) answer.status = answer.captures.length ? 'partial' : failure.reason;
+    answer.status = answer.captures.length ? 'partial' : answer.links.length ? 'metadata_only' : failure.reason;
   }
   return answer;
 }

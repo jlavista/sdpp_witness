@@ -3,7 +3,7 @@
 One read-only Cloudflare Worker for [SDPP](https://sdpp.net/). Ask for a domain
 and a **selector**, not a key file. The Worker queries Wayback, Arquivo.pt and
 Perma.cc in parallel. Clients need no credentials. An optional server-side
-Perma API key enables reading the newest public archive. This repository is
+Perma API key enables reading public archive records. This repository is
 independent of the signed-receipt pilot.
 
 [Try the live lookup for `verysimpleprovenance.org` / `key1`](https://sdpp-witness.ialavista.workers.dev/v1/witnesses?domain=verysimpleprovenance.org&selector=key1)
@@ -43,13 +43,13 @@ The response contains `domain`, `selector`, `url`, `relayed: true` and
 | Status | Meaning |
 | --- | --- |
 | `ok` | At least one raw key record was retrieved. |
-| `metadata_only` | Perma links are informational under the v1 policy, even if the Worker retrieved the archived text. |
+| `metadata_only` | Perma listings were found but no eligible archive bytes were available. A link alone is not evidence. |
 | `not_found` | No eligible entries were listed for the requested URL. |
 | `partial` | Some records were retrieved, but another replay failed. See `errors`. |
 | `invalid_response` | Invalid or oversized response, mismatched replay, or redirect. |
 | `timeout`, `unavailable`, `rate_limited` | No usable result from this service. A retry delay, if supplied, is in seconds. |
 
-Wayback and Arquivo captures include `capturedAt`, `originalUrl`, `originalStatus`,
+Wayback, Arquivo and Perma captures include `capturedAt`, `originalUrl`, `originalStatus`,
 `replayUrl` and `record`. The relay checks the exact original HTTPS URL, original
 and replay status 200, visible replay metadata, and SDPP key-record syntax.
 It removes at most one final LF. Retirement dates and revocation records are
@@ -60,14 +60,14 @@ and CDX profiles are adapted from
 ### Perma.cc
 
 The Worker uses the public TimeMap for discovery. Each link retains `url` and
-`createdAt`. With the `PERMA_API_KEY` Worker secret, the newest link can also
-contain `archivedRecord: { capturedAt, record }`. `capturedAt` comes from the
-WARC response, not the time the link was created. For compatibility with the
-current browser and SDPP witness profile, Perma's `captures` remains empty.
-Do not count this optional field as an independent verification verdict.
+`createdAt`. With the `PERMA_API_KEY` Worker secret, eligible HTTP responses
+from the archive appear in `captures` with `source: "perma-warc"` and
+`userUpload: false`. `capturedAt` comes from the WARC response, not the time
+the link was created. `replayUrl` identifies the public Perma link. The newest
+link retains `archivedRecord` for older callers; do not count that copy twice.
 
-The Worker makes at most two authenticated GETs, to the [Perma API](https://api.perma.cc/)
-for that public GUID and its WARC download. It never lists account archives,
+The Worker makes at most two authenticated GETs per listed GUID (up to eight),
+to the [Perma API](https://api.perma.cc/) for its metadata and WARC. It never lists account archives,
 follows redirects, or sends credentials to the public viewer. It requires an
 active public record for the exact URL, a successful non-uploaded primary
 capture and a single matching HTTP 200 text response. It accepts at most
