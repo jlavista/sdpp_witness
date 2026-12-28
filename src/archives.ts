@@ -1,4 +1,4 @@
-// SDPP Preview 7 CDX and raw replay profiles (web/witness.ts). No DNS or document verdicts here.
+// SDPP CDX and raw replay profiles (web/witness.ts). No DNS or document verdicts here.
 import { InvalidArchive, readKeyResponse } from './warc.ts';
 import { maxRecordBytes, recordIdentity } from './record.ts';
 
@@ -127,7 +127,9 @@ function parseRecord(body: string) {
 
 function dates(id: Index, target: string, text: string, now: number) {
   const stamps = new Map<string, string>();
+  let count = 0;
   function add(stamp: unknown, url: unknown, status: unknown) {
+    count++;
     if (typeof stamp !== 'string' || typeof url !== 'string' || status == null) invalid();
     if (url !== target || (status !== '200' && status !== 200)) return;
     if (!/^\d{14}$/.test(stamp)) invalid();
@@ -150,16 +152,19 @@ function dates(id: Index, target: string, text: string, now: number) {
       add(row?.timestamp, row?.url, row?.status);
     }
   }
-  return [...stamps].sort(([a], [b]) => a < b ? 1 : a > b ? -1 : 0);
+  const newest = [...stamps].sort(([a], [b]) => a < b ? 1 : a > b ? -1 : 0).slice(0, maxCaptures);
+  return { newest, truncated: count > maxCaptures };
 }
 
 async function indexed(id: Index, url: string, answer: Answer, signal: AbortSignal, now: number) {
   const params = new URLSearchParams({ url, output: 'json' });
   params.set(id === 'ia' ? 'fl' : 'fields', id === 'ia' ? 'timestamp,original,statuscode,digest' : 'timestamp,url,status,digest');
   params.set('filter', id === 'ia' ? 'statuscode:200' : '=status:200');
-  const list = dates(id, url, await read(`${indexes[id]}?${params}`, signal), now);
-  if (list.length > maxCaptures) answer.truncated = true;
-  for (const [stamp, capturedAt] of list.slice(0, maxCaptures)) {
+  params.set('limit', String(id === 'ia' ? -(maxCaptures + 1) : maxCaptures + 1));
+  if (id === 'arquivo') params.set('sort', 'reverse');
+  const { newest, truncated } = dates(id, url, await read(`${indexes[id]}?${params}`, signal), now);
+  if (truncated) answer.truncated = true;
+  for (const [stamp, capturedAt] of newest) {
     const replayUrl = `${replays[id]}${stamp}id_/${url}`;
     try {
       const body = await read(replayUrl, signal, { original: url, at: capturedAt });

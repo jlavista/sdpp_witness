@@ -59,8 +59,10 @@ It removes at most one final LF. Compare each returned `v=SDPP1; d=...; s=...; a
 line including any `; na=...` with the expected labeled record. A syntactically
 valid difference or revocation at the exact URL is returned for conflict detection,
 not silently dropped. DNS text without the identity fields is not a file.
-The CDX profiles are adapted from
-[SDPP Preview 7](https://github.com/jlavista/SDPP/tree/e2af077ed17a4d53ad48e4ea0d159035f40b435d/web).
+See the [SDPP witness profiles](https://sdpp.net/specifications.html#witness).
+The relay requests the last nine Wayback rows (`limit=-9`) or the newest nine
+Arquivo.pt rows (`sort=reverse&limit=9`). A ninth row signals truncation.
+It checks exact URLs and dates before replaying at most eight distinct capture times.
 
 ### Perma.cc
 

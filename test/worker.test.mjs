@@ -110,6 +110,8 @@ test('all three providers run concurrently; distinct dated replays, no verdict a
     await ready;
     if (url.pathname.endsWith('/cdx')) {
       assert.equal(url.searchParams.get('url'), original);
+      assert.equal(url.searchParams.get('limit'), url.hostname === 'web.archive.org' ? '-9' : '9');
+      if (url.hostname === 'arquivo.pt') assert.equal(url.searchParams.get('sort'), 'reverse');
       if (url.hostname === 'web.archive.org') return ia(row(), row(), row('20230102030405'),
         row(stamp, original.replace('https:', 'http:')), row('20240102030405', original, '302'));
       assert.equal(url.hostname, 'arquivo.pt');
@@ -295,17 +297,24 @@ test('bad or inaccessible Perma downloads leave just the public listing, not obs
   }
 });
 
-test('replays at most eight exact, newest captures and exposes incomplete history', async t => {
+test('limits the index before downloading a long history and retains the newest conflict', async t => {
   let replays = 0;
+  const stamps = Array.from({ length: 601 }, (_, i) => new Date(Date.UTC(2025, 0, 1, 0, 0, i))
+    .toISOString().replace(/\D/g, '').slice(0, 14));
   t.mock.method(globalThis, 'fetch', async address => {
-    if (address.includes('cdx?')) return ia(...Array.from({ length: 12 }, (_, i) => row(`20250101${String(i).padStart(2,'0')}0000`)));
+    if (address.includes('cdx?')) {
+      const limit = Number(new URL(address).searchParams.get('limit'));
+      assert.equal(limit, -9);
+      return ia(...stamps.slice(limit).map(t => row(t)));
+    }
     replays++;
-    return replay();
+    return replay(address.includes(stamps.at(-1)) ? revoked : record);
   });
   const a = await collect('ia', original, new AbortController().signal);
   assert.equal(replays, 8);
   assert.equal(a.truncated, true);
-  assert.equal(a.captures.at(-1).capturedAt, '2025-01-01T04:00:00.000Z');
+  assert.equal(a.captures[0].record, revoked);
+  assert.equal(a.captures.at(-1).capturedAt, '2025-01-01T00:09:53.000Z');
 });
 
 test('a deadline returns timeout, not a false miss', async t => {
