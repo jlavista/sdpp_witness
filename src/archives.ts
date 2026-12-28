@@ -1,5 +1,6 @@
 // SDPP Preview 7 CDX and raw replay profiles (web/witness.ts). No DNS or document verdicts here.
 import { InvalidArchive, readKeyResponse } from './warc.ts';
+import { maxRecordBytes, recordIdentity } from './record.ts';
 
 export const providers = ['ia', 'arquivo', 'perma'] as const;
 export type Provider = typeof providers[number];
@@ -24,7 +25,6 @@ const indexes = { ia: 'https://web.archive.org/cdx/search/cdx', arquivo: 'https:
 const replays = { ia: 'https://web.archive.org/web/', arquivo: 'https://arquivo.pt/noFrame/replay/' };
 const maxCaptures = 8;
 const maxIndexBytes = 65536;
-const keyRecord = /^v=SDPP1; a=[a-z][a-z0-9-]{0,31}; ph=(?:([A-Za-z0-9+/]{86}==)(?:; na=(0|[1-9][0-9]{0,11}))?)?$/;
 
 class ArchiveError extends Error {
   reason: Failure | 'not_found';
@@ -90,7 +90,7 @@ async function read(url: string, signal: AbortSignal, replay?: { original: strin
       invalid();
     }
   }
-  return decode(await bounded(body, replay ? 256 : maxIndexBytes));
+  return decode(await bounded(body, replay ? maxRecordBytes : maxIndexBytes));
 }
 
 async function bounded(body: ReadableStream<Uint8Array>, limit: number) {
@@ -121,8 +121,7 @@ function decode(bytes: Uint8Array) {
 
 function parseRecord(body: string) {
   const record = body.endsWith('\n') ? body.slice(0, -1) : body;
-  const match = keyRecord.exec(record);
-  if (!match || (match[1] && btoa(atob(match[1])) !== match[1]) || Number(match[2] ?? 0) > 253402300799) invalid();
+  if (!recordIdentity(record)) invalid();
   return record;
 }
 

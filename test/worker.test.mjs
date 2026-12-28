@@ -3,12 +3,14 @@ import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import worker from '../src/index.ts';
 import { collect } from '../src/archives.ts';
+import { keyFileStem, recordIdentity } from '../src/record.ts';
 
-const original = 'https://example.org/.well-known/sdpp/key1.txt';
+const original = 'https://example.org/.well-known/sdpp/beeq-scij-beeq-scij-beeq.txt';
 const endpoint = 'https://relay.example/v1/witnesses';
-const query = '?domain=example.org&selector=key1';
-const record = `v=SDPP1; a=mldsa87; ph=${Buffer.alloc(64, 9).toString('base64')}; na=1999999999`;
-const revoked = 'v=SDPP1; a=mldsa87; ph=';
+const ph = Buffer.alloc(64, 9).toString('base64');
+const query = `?domain=example.org&selector=key1&ph=${encodeURIComponent(ph)}`;
+const revoked = 'v=SDPP1; d=example.org; s=key1; a=mldsa87; ph=';
+const record = `${revoked}${ph}; na=1999999999`;
 const stamp = '20250102030405';
 const ia = (...rows) => Response.json([['timestamp', 'original', 'statuscode', 'digest'], ...rows]);
 const row = (date = stamp, url = original, code = '200') => [date, url, code, '-'];
@@ -38,12 +40,15 @@ function service(t, fetcher, allowed = true, permaKey) {
 
 test('only canonical public identities are accepted; never fetch a supplied URL', async t => {
   const call = service(t, () => assert.fail('Unexpected archive request'));
-  for (const q of ['', '?domain=example.org', '?selector=key1', query + '&url=https://example.org',
-    query + '&domain=example.org', query + '&selector=other', '?domain=127.0.0.1&selector=x',
+  for (const q of ['', '?domain=example.org', '?selector=key1', '?domain=example.org&selector=key1',
+    query + '&ph=', query + '&url=https://example.org', query + '&domain=example.org', query + '&selector=other',
+    ...['', 'abc', ph.slice(0, -2), ph.slice(0, -3) + 'x==', Buffer.alloc(63).toString('base64')]
+      .map(value => `?domain=example.org&selector=key1&ph=${encodeURIComponent(value)}`),
+    ...['?domain=127.0.0.1&selector=x',
     '?domain=https://example.org&selector=x', '?domain=example.org&selector=../other',
     '?domain=bad.local&selector=x', '?domain=Example.org&selector=x', '?domain=x..org&selector=x',
     '?domain=example.org&selector=' + 'a'.repeat(64), '?domain=example.org&selector=x%0A',
-    `?domain=${('a'.repeat(60) + '.').repeat(4)}org&selector=press1`]) {
+    `?domain=${('a'.repeat(60) + '.').repeat(4)}org&selector=press1`].map(q => `${q}&ph=${encodeURIComponent(ph)}`)]) {
     assert.equal((await call(q)).status, 400, q);
   }
   assert.equal((await call(query, 'POST')).status, 405);
@@ -51,6 +56,40 @@ test('only canonical public identities are accepted; never fetch a supplied URL'
   const opts = await call('', 'OPTIONS');
   assert.equal(opts.status, 204);
   assert.equal(opts.headers.get('access-control-allow-origin'), '*');
+});
+
+test('the filename uses 100 digest bits, but caches isolate full fingerprints and selectors', async t => {
+  assert.equal(keyFileStem('3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=='),
+    '3wxt-limt-mf5l-vtcb-one2');
+  const digest = Buffer.from(ph, 'base64');
+  digest[12] ^= 8;
+  const other = digest.toString('base64');
+  assert.equal(keyFileStem(other), keyFileStem(ph));
+  digest[12] ^= 16;
+  assert.notEqual(keyFileStem(digest.toString('base64')), keyFileStem(ph));
+  const call = service(t, async address => {
+    if (address.includes('cdx?')) return address.includes('arquivo.pt') ? new Response('') : ia(row());
+    if (address.includes('/timemap/')) return Response.json({ original_uri: original, mementos: { list: [] } });
+    return replay();
+  });
+  await call();
+  assert.ok((await (await call()).json()).witnesses.every(w => w.cached));
+  for (const suffix of [query.replace('key1', 'key2'), query.replace(encodeURIComponent(ph), encodeURIComponent(other))]) {
+    const response = await (await call(suffix)).json();
+    assert.equal(response.url, original);
+    assert.ok(response.witnesses.every(w => !w.cached));
+    assert.equal(response.witnesses[0].captures[0].record, record);
+    assert.equal((await (await call(suffix)).json()).witnesses[0].cached, false);
+  }
+});
+
+test('public records require one canonical domain and selector; DNS text is not a public file', () => {
+  assert.deepEqual(recordIdentity(record), { domain: 'example.org', selector: 'key1', ph });
+  for (const bad of [record.replace('d=example.org; ', ''), record.replace('s=key1; ', ''), record.replace('; s=', '; s=key1; s='),
+    record.replace('example.org', 'Example.org'), record.replace('key1', 'bad_label'), record.replace('d=example.org; s=key1; ', ''),
+    revoked + '; na=1', record.replace('key1', ''), record.replace('example.org', 'example.org.')]) {
+    assert.equal(recordIdentity(bad), undefined);
+  }
 });
 
 test('rate limiting happens before any requests to the archives', async t => {
@@ -101,9 +140,9 @@ test('all three providers run concurrently; distinct dated replays, no verdict a
   assert.equal(arquivo.captures[0].originalUrl, original);
   assert.equal(perma.links[0].url, 'https://perma.cc/AB12-CD34');
   assert.deepEqual(perma.captures, []);
-  const cached = await (await call('?selector=key1&domain=example.org')).json();
-  assert.ok(cached.witnesses.every(w => w.cached));
-  assert.equal(contacts.length, 6);
+  const cached = await (await call(`?selector=key1&domain=example.org&ph=${encodeURIComponent(ph)}`)).json();
+  assert.deepEqual(cached.witnesses.map(w => w.cached), [false, true, true]);
+  assert.equal(contacts.length, 9);
 });
 
 test('distinguishes real misses, temporary provider failure and blocked access; retries only failures', async t => {
@@ -125,7 +164,7 @@ test('rejects redirects, substitutions, malformed and oversized replay bodies, r
   const invalid = [
     Response.redirect('https://example.org/'), replay(record, { 'Memento-Datetime': 'Fri, 03 Jan 2025 03:04:05 GMT' }),
     replay(record, { Link: '<https://other.org/>; rel="original"' }), replay(record + '\r\n'), replay(record + '\n\n'),
-    replay('x'.repeat(257)), replay(record, { 'Content-Type': 'text/html' }), replay('not a key record'),
+    replay('x'.repeat(513)), replay(record, { 'Content-Type': 'text/html' }), replay('not a key record'),
     replay(record.replace('==', '=!')), replay(record.replace('1999999999', '999999999999')),
   ];
   for (const bad of invalid) {
@@ -243,7 +282,7 @@ test('bad or inaccessible Perma downloads leave just the public listing, not obs
     warc(Buffer.alloc(256 * 1024 + 1)), warc(gzipSync(Buffer.alloc(512 * 1024 + 1))),
     warc(member({ url: original + '/' })), warc(member(), member()), warc(member({ status: 302 })),
     warc(member({ date: '2024-01-01T00:00:00Z' })), warc(member({ extra: 'WARC-Truncated: length\r\n' })),
-    warc(member({ body: record + '\r\n' })), warc(member({ body: 'x'.repeat(257) })), warc(member({ body: 'challenge' }))]) {
+    warc(member({ body: record + '\r\n' })), warc(member({ body: 'x'.repeat(513) })), warc(member({ body: 'challenge' }))]) {
     const responses = [timeMap(), archive(), bad];
     const stub = t.mock.method(globalThis, 'fetch', async () => responses.shift());
     const answer = await collect('perma', original, new AbortController().signal, 'fixture-only');

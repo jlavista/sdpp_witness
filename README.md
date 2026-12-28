@@ -1,19 +1,21 @@
 # SDPP archive relay
 
 One read-only Cloudflare Worker for [SDPP](https://sdpp.net/). Ask for a domain
-and a **selector**, not a key file. The Worker queries Wayback, Arquivo.pt and
+and a **selector** plus the full public key fingerprint `ph`, not a key file. The Worker queries Wayback, Arquivo.pt and
 Perma.cc in parallel. Clients need no credentials. An optional server-side
 Perma API key enables reading public archive records. This repository is
 independent of the signed-receipt pilot.
 
-[Try the live lookup for `verysimpleprovenance.org` / `key1`](https://sdpp-witness.ialavista.workers.dev/v1/witnesses?domain=verysimpleprovenance.org&selector=key1)
+[Example lookup for `verysimpleprovenance.org` / `key1`](https://sdpp-witness.ialavista.workers.dev/v1/witnesses?domain=verysimpleprovenance.org&selector=key1&ph=Y3ydMG%2BJSYJoIV%2F38NCccwUA0rgNX%2BYanTlXirwuyLLO4iECdGo23Q2JdrIgeziDIoe1S%2B6d6CbTBDG9fZ7okg%3D%3D)
 
 ```http
-GET /v1/witnesses?domain=verysimpleprovenance.org&selector=key1
+GET /v1/witnesses?domain=verysimpleprovenance.org&selector=key1&ph=Y3ydMG%2BJSYJoIV%2F38NCccwUA0rgNX%2BYanTlXirwuyLLO4iECdGo23Q2JdrIgeziDIoe1S%2B6d6CbTBDG9fZ7okg%3D%3D
 ```
 
 The only lookup target for that example is
-`https://verysimpleprovenance.org/.well-known/sdpp/key1.txt`. The Worker sends
+`https://verysimpleprovenance.org/.well-known/sdpp/mn6j-2mdp-rfey-e2bb-l737.txt`.
+The filename uses the first 20 lowercase RFC 4648 Base32 symbols of the decoded
+SHA-512 digest, in groups of four. The Worker sends
 the URL to the archives, never to the publisher. Use lowercase ASCII DNS names
 (punycode for international names). Full URLs, IP addresses, duplicate parameters
 and additional query fields are rejected. Never send a document, signature,
@@ -23,7 +25,8 @@ document hash, private key or password.
 
 ```js
 const base = 'https://sdpp-witness.ialavista.workers.dev';
-const params = new URLSearchParams({ domain: 'verysimpleprovenance.org', selector: 'key1' });
+const ph = 'Y3ydMG+JSYJoIV/38NCccwUA0rgNX+YanTlXirwuyLLO4iECdGo23Q2JdrIgeziDIoe1S+6d6CbTBDG9fZ7okg==';
+const params = new URLSearchParams({ domain: 'verysimpleprovenance.org', selector: 'key1', ph });
 const res = await fetch(`${base}/v1/witnesses?${params}`, {
   credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
 });
@@ -36,7 +39,7 @@ for (const { id, status, captures, links } of witnesses) {
 
 `GET /` returns an example request. The API supports cross-origin GETs and
 OPTIONS. HTTP 200 means the lookup finished, **not** that a key was verified.
-The response contains `domain`, `selector`, `url`, `relayed: true` and
+The response contains `domain`, `selector`, `ph`, `url`, `relayed: true` and
 `witnesses` in the order `ia`, `arquivo`, `perma`. Each answer has a `status`,
 `captures`, `links`, `cached` and, when consulted, `checkedAt`.
 
@@ -52,9 +55,11 @@ The response contains `domain`, `selector`, `url`, `relayed: true` and
 Wayback, Arquivo and Perma captures include `capturedAt`, `originalUrl`, `originalStatus`,
 `replayUrl` and `record`. The relay checks the exact original HTTPS URL, original
 and replay status 200, visible replay metadata, and SDPP key-record syntax.
-It removes at most one final LF. Retirement dates and revocation records are
-preserved. No arbitrary links from a response are followed. The SDPP parsing
-and CDX profiles are adapted from
+It removes at most one final LF. Compare each returned `v=SDPP1; d=...; s=...; a=...; ph=...`
+line including any `; na=...` with the expected labeled record. A syntactically
+valid difference or revocation at the exact URL is returned for conflict detection,
+not silently dropped. DNS text without the identity fields is not a file.
+The CDX profiles are adapted from
 [SDPP Preview 7](https://github.com/jlavista/SDPP/tree/e2af077ed17a4d53ad48e4ea0d159035f40b435d/web).
 
 ### Perma.cc
@@ -71,12 +76,12 @@ to the [Perma API](https://api.perma.cc/) for its metadata and WARC. It never li
 follows redirects, or sends credentials to the public viewer. It requires an
 active public record for the exact URL, a successful non-uploaded primary
 capture and a single matching HTTP 200 text response. It accepts at most
-256 KiB compressed, 512 KiB expanded, 64 WARC records and 256 key bytes.
+256 KiB compressed, 512 KiB expanded, 64 WARC records and 512 key record bytes.
 Only the key line and capture date are added, never the archive or account
 metadata. Unavailable, unauthorized or malformed downloads leave the public
 links intact and report an error. Access depends on the Perma account.
 
-The relay can see the caller's address, the domain and the selector. The
+The relay can see the caller's address, domain, selector and public `ph` (never a document digest). The
 archives receive the public key URL. A relay can change or omit results:
 label these as relayed responses, not independent proof. Verify the document
 and live DNS separately. Never override revocation or infer continuous
@@ -85,10 +90,11 @@ publication from a sampled history.
 ## Limits
 
 - 20 seconds per service, including index and replays. Maximum 64 KiB per
-  index and 256 bytes per replay. At most eight newest distinct captures per
+  index and 512 bytes per replay. At most eight newest distinct captures per
   archive; `truncated: true` indicates additional entries. Do not infer a
   complete history from a truncated or partial answer.
-- Successful results are cached for five minutes per service and location;
+- Successful results are cached for five minutes per service, location, domain,
+  selector and full fingerprint;
   misses for one minute. Failures are not cached. A provider's HTTP 429
   pauses fresh lookups for that provider in the current Worker instance.
 - The configured Cloudflare rate limiter allows 30 lookups per client IP per
