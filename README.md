@@ -95,7 +95,8 @@ follows redirects, or sends credentials to the public viewer. It requires an
 active public record for the exact URL, a successful non-uploaded primary
 capture and a single matching HTTP 200 response (`application/json` in v2,
 `text/plain` in v1). It accepts at most 256 KiB compressed, 512 KiB expanded,
-64 WARC records and 4096 key record bytes (512 in v1).
+64 WARC records and 4096 key record bytes (512 in v1). For JSON, an archived
+HTTP gzip body has its own limits: 8192 bytes compressed and 4096 decoded.
 Only the key record and capture date are added, never the archive or account
 metadata. Unavailable, unauthorized or malformed downloads leave the public
 links intact and report an error. Access depends on the Perma account.

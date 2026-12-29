@@ -23,17 +23,21 @@ function headers(data: Buffer) {
   return { first, fields, rest: data.subarray(end + 4) };
 }
 
-/** Only a complete, unique HTTP response for the exact key URL is eligible. */
-export function readKeyResponse(compressed: Uint8Array, target: string, createdAt: string, now: number) {
-  let data: Buffer;
+function expand(compressed: Uint8Array, maxOutputLength: number) {
   try {
-    // Perma compresses individual WARC records as concatenated gzip members.
-    data = gunzipSync(compressed, { maxOutputLength: 512 * 1024 });
+    return gunzipSync(compressed, { maxOutputLength });
   } catch (error) {
     if (error instanceof Error && 'code' in error &&
         ['Z_DATA_ERROR', 'Z_BUF_ERROR', 'ERR_BUFFER_TOO_LARGE'].includes(String(error.code))) invalid();
     throw error;
   }
+}
+
+/** Only a complete, unique HTTP response for the exact key URL is eligible. */
+export function readKeyResponse(compressed: Uint8Array, target: string, createdAt: string, now: number) {
+  // WARC compression and the archived HTTP content coding are independent.
+  const archive: Buffer = expand(compressed, 512 * 1024);
+  let data = archive;
   let found: { capturedAt: string; bytes: Uint8Array } | undefined;
   let count = 0;
   while (data.length) {
@@ -55,11 +59,13 @@ export function readKeyResponse(compressed: Uint8Array, target: string, createdA
     const http = headers(rest.subarray(0, length));
     const type = http.fields.get('content-type')?.split(';')[0].trim().toLowerCase();
     const declared = http.fields.get('content-length');
+    const coding = (http.fields.get('content-encoding') ?? 'identity').toLowerCase();
+    const gzip = target.endsWith('.json') && coding === 'gzip';
     if (!/^HTTP\/(?:1\.[01]|2(?:\.0)?) 200(?: |$)/.test(http.first) || type !== recordMediaType(target) ||
         http.fields.has('transfer-encoding') || http.fields.has('content-range') ||
-        (http.fields.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity' ||
-        http.rest.length > maxRecordBytes(target) || (declared !== undefined && declared !== String(http.rest.length))) invalid();
-    found = { capturedAt, bytes: http.rest };
+        (!gzip && coding !== 'identity') || http.rest.length > (gzip ? 8192 : maxRecordBytes(target)) ||
+        (declared !== undefined && declared !== String(http.rest.length))) invalid();
+    found = { capturedAt, bytes: gzip ? expand(http.rest, maxRecordBytes(target)) : http.rest };
   }
   if (!found) invalid();
   return found;

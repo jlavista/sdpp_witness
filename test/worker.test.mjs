@@ -4,6 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import worker, { compact } from '../src/index.ts';
 import { collect } from '../src/archives.ts';
+import { readKeyResponse, InvalidArchive } from '../src/warc.ts';
 import { keyFileStem, recordIdentity } from '../src/record.ts';
 
 const original = 'https://example.org/.well-known/sdpp/beeq-scij-beeq-scij-beeq.txt';
@@ -275,6 +276,21 @@ test('24 distinct large records remain bounded without dropping observations', (
   assert.ok(data.records.every(body => recordIdentity(body, true)));
   assert.equal(data.witnesses[2].captures[7].recordIndex, 23);
   assert.ok(Buffer.byteLength(JSON.stringify(data)) < 262144);
+});
+
+test('v2 separates WARC compression from bounded HTTP gzip and fails on incomplete or oversized data', () => {
+  const url = original.replace('.txt', '.json');
+  function read(payload) {
+    const head = Buffer.from(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: ${payload.length}\r\n\r\n`);
+    const warc = Buffer.from(`WARC/1.1\r\nWARC-Target-URI: ${url}\r\nWARC-Date: ${capturedAt}\r\nWARC-Type: response\r\n` +
+      `Content-Type: application/http; msgtype=response\r\nContent-Length: ${head.length + payload.length}\r\n\r\n`);
+    return readKeyResponse(gzipSync(Buffer.concat([warc, head, payload, Buffer.from('\r\n\r\n')])), url, createdAt, Date.now());
+  }
+  const payload = gzipSync(jsonBody);
+  assert.equal(read(payload).bytes.toString(), jsonBody);
+  assert.throws(() => read(payload.subarray(0, -1)), InvalidArchive);
+  assert.throws(() => read(gzipSync(Buffer.alloc(4097))), InvalidArchive);
+  assert.throws(() => read(Buffer.alloc(8193)), InvalidArchive);
 });
 
 test('server-only Perma key reads a public WARC, preserves v1 links and caches no account data', async t => {
