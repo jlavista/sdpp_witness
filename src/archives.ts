@@ -1,6 +1,6 @@
 // SDPP CDX and raw replay profiles (web/witness.ts). No DNS or document verdicts here.
 import { InvalidArchive, readKeyResponse } from './warc.ts';
-import { maxRecordBytes, recordIdentity } from './record.ts';
+import { maxRecordBytes, recordIdentity, recordMediaType } from './record.ts';
 
 export const providers = ['ia', 'arquivo', 'perma'] as const;
 export type Provider = typeof providers[number];
@@ -83,14 +83,14 @@ async function read(url: string, signal: AbortSignal, replay?: { original: strin
   if (replay) {
     const date = headers.get('Memento-Datetime');
     const original = headers.get('Link')?.match(/<([^>]+)>\s*;\s*rel="?original"?(?:\s*[,;]|$)/i);
-    if (headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'text/plain' ||
+    if (headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== recordMediaType(replay.original) ||
         (date !== null && Date.parse(date) !== Date.parse(replay.at)) ||
         (original && original[1] !== replay.original)) {
       await body.cancel();
       invalid();
     }
   }
-  return decode(await bounded(body, replay ? maxRecordBytes : maxIndexBytes));
+  return decode(await bounded(body, replay ? maxRecordBytes(replay.original) : maxIndexBytes));
 }
 
 async function bounded(body: ReadableStream<Uint8Array>, limit: number) {
@@ -119,9 +119,10 @@ function decode(bytes: Uint8Array) {
   }
 }
 
-function parseRecord(body: string) {
-  const record = body.endsWith('\n') ? body.slice(0, -1) : body;
-  if (!recordIdentity(record)) invalid();
+function parseRecord(body: string, target: string) {
+  const json = target.endsWith('.json');
+  const record = !json && body.endsWith('\n') ? body.slice(0, -1) : body;
+  if (!recordIdentity(record, json)) invalid();
   return record;
 }
 
@@ -168,7 +169,7 @@ async function indexed(id: Index, url: string, answer: Answer, signal: AbortSign
     const replayUrl = `${replays[id]}${stamp}id_/${url}`;
     try {
       const body = await read(replayUrl, signal, { original: url, at: capturedAt });
-      const record = parseRecord(body);
+      const record = parseRecord(body, url);
       answer.captures.push({ capturedAt, originalUrl: url, originalStatus: 200, replayUrl, record });
     } catch (error) {
       if (!(error instanceof ArchiveError) || error.reason === 'not_found') throw error;
@@ -204,7 +205,7 @@ async function perma(url: string, answer: Answer, signal: AbortSignal, now: numb
   for (const link of answer.links) {
     try {
       const archived = await permaRecord(link, url, signal, now, apiKey);
-      if (link === answer.links[0]) link.archivedRecord = archived;
+      if (link === answer.links[0] && url.endsWith('.txt')) link.archivedRecord = archived;
       answer.captures.push({ ...archived, originalUrl: url, originalStatus: 200, replayUrl: link.url,
         source: 'perma-warc', userUpload: false });
     } catch (error) {
@@ -234,7 +235,7 @@ async function permaRecord(link: Link, target: string, signal: AbortSignal, now:
   const primary = archive.captures.filter((c: { role?: unknown } | null) => c?.role === 'primary');
   if (primary.length !== 1 || primary[0].url !== target || primary[0].status !== 'success' ||
       primary[0].record_type !== 'response' || primary[0].user_upload !== false ||
-      typeof primary[0].content_type !== 'string' || primary[0].content_type.split(';')[0].trim().toLowerCase() !== 'text/plain') invalid();
+      typeof primary[0].content_type !== 'string' || primary[0].content_type.split(';')[0].trim().toLowerCase() !== recordMediaType(target)) invalid();
 
   const download = await request(`${endpoint}download`, signal, apiKey);
   const type = download.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
@@ -244,7 +245,7 @@ async function permaRecord(link: Link, target: string, signal: AbortSignal, now:
   }
   const warc = await bounded(download.body, 256 * 1024);
   const { capturedAt, bytes } = readKeyResponse(warc, target, link.createdAt, now);
-  return { capturedAt, record: parseRecord(decode(bytes)) };
+  return { capturedAt, record: parseRecord(decode(bytes), target) };
 }
 
 export async function collect(id: Provider, url: string, signal: AbortSignal, permaKey?: string): Promise<Answer> {

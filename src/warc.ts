@@ -1,6 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { gunzipSync } from 'node:zlib';
-import { maxRecordBytes } from './record.ts';
+import { maxRecordBytes, recordMediaType } from './record.ts';
 
 export class InvalidArchive extends Error {}
 
@@ -55,10 +55,10 @@ export function readKeyResponse(compressed: Uint8Array, target: string, createdA
     const http = headers(rest.subarray(0, length));
     const type = http.fields.get('content-type')?.split(';')[0].trim().toLowerCase();
     const declared = http.fields.get('content-length');
-    if (!/^HTTP\/(?:1\.[01]|2(?:\.0)?) 200(?: |$)/.test(http.first) || type !== 'text/plain' ||
+    if (!/^HTTP\/(?:1\.[01]|2(?:\.0)?) 200(?: |$)/.test(http.first) || type !== recordMediaType(target) ||
         http.fields.has('transfer-encoding') || http.fields.has('content-range') ||
         (http.fields.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity' ||
-        http.rest.length > maxRecordBytes || (declared !== undefined && declared !== String(http.rest.length))) invalid();
+        http.rest.length > maxRecordBytes(target) || (declared !== undefined && declared !== String(http.rest.length))) invalid();
     found = { capturedAt, bytes: http.rest };
   }
   if (!found) invalid();

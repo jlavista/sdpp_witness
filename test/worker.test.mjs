@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
-import worker from '../src/index.ts';
+import { createHash } from 'node:crypto';
+import worker, { compact } from '../src/index.ts';
 import { collect } from '../src/archives.ts';
 import { keyFileStem, recordIdentity } from '../src/record.ts';
 
@@ -29,8 +30,8 @@ function service(t, fetcher, allowed = true, permaKey) {
     else delete globalThis.caches;
   });
   t.mock.method(globalThis, 'fetch', fetcher);
-  return async (suffix = query, method = 'GET') => {
-    const req = new Request(endpoint + suffix, { method, headers: { Origin: 'https://sdpp.net', Cookie: 'not-forwarded' } });
+  return async (suffix = query, method = 'GET', route = endpoint) => {
+    const req = new Request(route + suffix, { method, headers: { Origin: 'https://sdpp.net', Cookie: 'not-forwarded' } });
     const response = await worker.fetch(req, { LOOKUPS: { limit: async () => ({ success: allowed }) }, PERMA_API_KEY: permaKey },
       { waitUntil: promise => pending.push(promise) });
     await Promise.all(pending);
@@ -207,12 +208,74 @@ const archive = overrides => Response.json({
   captures: [primary], notes: 'not for clients', warc_download_url: 'https://other.example/never-follow', ...overrides,
 });
 
-function member({ url = original, body = record + '\n', status = 200, date = capturedAt, extra = '' } = {}) {
-  const message = `HTTP/1.1 ${status} OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+function member({ url = original, body = record + '\n', status = 200, date = capturedAt, extra = '', type = 'text/plain' } = {}) {
+  const message = `HTTP/1.1 ${status} OK\r\nContent-Type: ${type}; charset=utf-8\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
   return gzipSync(`WARC/1.1\r\nWARC-Target-URI: ${url}\r\nWARC-Date: ${date}\r\nWARC-Type: response\r\n${extra}` +
     `Content-Type: application/http; msgtype=response\r\nContent-Length: ${message.length}\r\n\r\n${message}\r\n\r\n`);
 }
 const warc = (...members) => new Response(Buffer.concat(members), { headers: { 'Content-Type': 'application/gzip' } });
+
+function jsonFile(byte, n = 2592, algorithm = 'mldsa87') {
+  const key = Buffer.alloc(n, byte);
+  return { v: 'SDPP1', d: 'example.org', s: 'key1', a: algorithm, p: key.toString('base64'),
+    ph: createHash('sha512').update(key).digest('base64') };
+}
+const active = jsonFile(3);
+const jsonBody = JSON.stringify(active) + '\n';
+const tombstone = '{"v":"SDPP1","d":"example.org","s":"key1","a":"mldsa87","ph":""}\n';
+
+test('v2 rejects noncanonical bytes, incorrect fingerprints, wrong lengths and signed publisher files', () => {
+  assert.equal(recordIdentity(jsonBody, true).ph, active.ph);
+  assert.equal(recordIdentity(tombstone, true).ph, '');
+  assert.equal(recordIdentity(JSON.stringify(jsonFile(8, 8, 'future')) + '\n', true).selector, 'key1');
+  for (const bad of [jsonBody.trimEnd(), jsonBody + '\n', jsonBody.replace('\n', '\r\n'), '\ufeff' + jsonBody,
+    jsonBody.replace('{', '{"v":"SDPP1",'), jsonBody.replace('key1', '\\u006bey1'),
+    JSON.stringify(jsonFile(5, 30)) + '\n', JSON.stringify({ ...active, $sdpp: [] }) + '\n',
+    JSON.stringify({ ...active, ph }) + '\n', JSON.stringify({ ...active, na: '1' }) + '\n',
+    tombstone.replace('}', ',"na":1}'), record + '\n']) assert.equal(recordIdentity(bad, true), undefined);
+});
+
+test('v2 preserves exact bytes once across WARC and replays, without hiding newer conflicts or reusing v1', async t => {
+  const target = `https://example.org/.well-known/sdpp/${keyFileStem(active.ph)}.json`;
+  const type = 'application/json';
+  const call = service(t, async address => {
+    const url = new URL(address);
+    if (url.pathname.endsWith('/cdx')) {
+      const requested = url.searchParams.get('url');
+      if (requested.endsWith('.txt')) return url.hostname === 'arquivo.pt' ? new Response('') : ia();
+      assert.equal(requested, target);
+      return url.hostname === 'arquivo.pt' ? new Response('') : ia(row('20250102030412', target), row(stamp, target));
+    }
+    if (address.includes('/timemap/') && address.endsWith('.txt'))
+      return Response.json({ original_uri: target.replace('.json', '.txt'), mementos: { list: [] } });
+    if (address === `https://perma.cc/timemap/json/${target}`)
+      return Response.json({ original_uri: target, mementos: { list: [{ uri: permaUrl, datetime: createdAt }] } });
+    if (address === permaApi) return archive({ url: target, captures: [{ ...primary, url: target, content_type: type }] });
+    if (address === permaApi + 'download') return warc(member({ url: target, type, body: jsonBody }));
+    assert.ok(address.endsWith('id_/' + target));
+    return replay(address.includes(stamp) ? jsonBody : tombstone, { 'Content-Type': type });
+  }, true, 'fixture-only');
+  const q = query.replace(encodeURIComponent(ph), encodeURIComponent(active.ph));
+  await call(q);
+  const run = async () => (await call(q, 'GET', endpoint.replace('v1', 'v2'))).json();
+  const response = await run();
+  assert.equal(response.url, target);
+  assert.deepEqual(response.records, [tombstone, jsonBody]);
+  assert.deepEqual(response.witnesses[0].captures.map(c => c.recordIndex), [0, 1]);
+  assert.equal(response.witnesses[2].captures[0].recordIndex, 1);
+  assert.equal(response.witnesses[2].links[0].archivedRecord, undefined);
+  assert.equal((await run()).witnesses[0].cached, false);
+});
+
+test('24 distinct large records remain bounded without dropping observations', () => {
+  const data = compact(['ia', 'arquivo', 'perma'].map((id, i) => ({ id, links: [], captures:
+    Array.from({ length: 8 }, (_, j) => ({ record: JSON.stringify(jsonFile(i * 8 + j, 2940, 'future')) + '\n',
+      capturedAt, originalUrl: original, originalStatus: 200, replayUrl: `https://archive.example/${j}` })) })));
+  assert.equal(data.records.length, 24);
+  assert.ok(data.records.every(body => recordIdentity(body, true)));
+  assert.equal(data.witnesses[2].captures[7].recordIndex, 23);
+  assert.ok(Buffer.byteLength(JSON.stringify(data)) < 262144);
+});
 
 test('server-only Perma key reads a public WARC, preserves v1 links and caches no account data', async t => {
   const contacts = [];

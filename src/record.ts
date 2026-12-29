@@ -1,4 +1,8 @@
-export const maxRecordBytes = 512;
+import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
+
+export const maxRecordBytes = (target: string) => target.endsWith('.json') ? 4096 : 512;
+export const recordMediaType = (target: string) => target.endsWith('.json') ? 'application/json' : 'text/plain';
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const published = /^v=SDPP1; d=([a-z0-9.-]+); s=([a-z0-9-]+); a=[a-z][a-z0-9-]{0,31}; ph=(?:([A-Za-z0-9+/]{86}==)(?:; na=(0|[1-9][0-9]{0,11}))?)?$/;
 
@@ -31,8 +35,23 @@ export function keyFileStem(ph: string) {
   return stem;
 }
 
-export function recordIdentity(line: string) {
-  const m = line.length <= maxRecordBytes && published.exec(line);
+const jsonRecord = /^\{"v":"SDPP1","d":"([a-z0-9.-]+)","s":"([a-z0-9-]+)","a":"([a-z][a-z0-9-]{0,31})",(?:"p":"([A-Za-z0-9+/]+={0,2})","ph":"([A-Za-z0-9+/]{86}==)"(?:,"na":(0|[1-9][0-9]{0,11}))?|"ph":"")\}\n$/;
+
+export function recordIdentity(line: string, json = false) {
+  if (json) {
+    const match = line.length <= 4096 && jsonRecord.exec(line);
+    if (!match) return;
+    const [, domain, selector, algorithm, p, ph = '', cutoff] = match;
+    if (!validIdentity(domain, selector) || Number(cutoff ?? 0) > 253402300799) return;
+    if (p) {
+      const key = Buffer.from(p, 'base64');
+      if (!key.length || key.toString('base64') !== p ||
+          (algorithm === 'mldsa87' && key.length !== 2592) || (algorithm === 'mldsa65' && key.length !== 1952) ||
+          createHash('sha512').update(key).digest('base64') !== ph) return;
+    }
+    return { domain, selector, ph };
+  }
+  const m = line.length <= 512 && published.exec(line);
   if (!m || !validIdentity(m[1], m[2]) || (m[3] && !keyFileStem(m[3])) || Number(m[4] ?? 0) > 253402300799) return;
   return { domain: m[1], selector: m[2], ph: m[3] ?? '' };
 }

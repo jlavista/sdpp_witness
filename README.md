@@ -21,7 +21,23 @@ the URL to the archives, never to the publisher. Use lowercase ASCII DNS names
 and additional query fields are rejected. Never send a document, signature,
 document hash, private key or password.
 
-## Browser use
+## JSON publisher records (Preview 10)
+
+Use `GET /v2/witnesses` with the same three query parameters as the Preview 9
+example above. The target is now `https://DOMAIN/.well-known/sdpp/STEM.json`.
+The relay never contacts the publisher. For clients still using Preview 9,
+`/v1/witnesses` continues to query `.txt` files in a separate cache.
+
+Version 2 returns `records`, an array of up to 24 distinct complete JSON file
+strings. Each capture uses a zero-based integer `recordIndex` instead of `record`.
+Read `records[capture.recordIndex]` without trimming or reformatting it. Only
+identical bodies share an index. Keep the URL, timestamp and witness of every
+capture, including conflicts. Never count table rows as independent witnesses.
+Check the response limit (256 KiB), index range, exact bytes including LF, full
+key digest and expected DNS and publisher identity on the client. Neither a
+stored public key nor a reply from the relay authorizes the publisher.
+
+## Browser use (Preview 9)
 
 ```js
 const base = 'https://sdpp-witness.ialavista.workers.dev';
@@ -71,15 +87,16 @@ The Worker uses the public TimeMap for discovery. Each link retains `url` and
 from the archive appear in `captures` with `source: "perma-warc"` and
 `userUpload: false`. `capturedAt` comes from the WARC response, not the time
 the link was created. `replayUrl` identifies the public Perma link. The newest
-link retains `archivedRecord` for older callers; do not count that copy twice.
+link retains `archivedRecord` only in v1 for older callers; do not count that copy twice.
 
 The Worker makes at most two authenticated GETs per listed GUID (up to eight),
 to the [Perma API](https://api.perma.cc/) for its metadata and WARC. It never lists account archives,
 follows redirects, or sends credentials to the public viewer. It requires an
 active public record for the exact URL, a successful non-uploaded primary
-capture and a single matching HTTP 200 text response. It accepts at most
-256 KiB compressed, 512 KiB expanded, 64 WARC records and 512 key record bytes.
-Only the key line and capture date are added, never the archive or account
+capture and a single matching HTTP 200 response (`application/json` in v2,
+`text/plain` in v1). It accepts at most 256 KiB compressed, 512 KiB expanded,
+64 WARC records and 4096 key record bytes (512 in v1).
+Only the key record and capture date are added, never the archive or account
 metadata. Unavailable, unauthorized or malformed downloads leave the public
 links intact and report an error. Access depends on the Perma account.
 
@@ -92,7 +109,7 @@ publication from a sampled history.
 ## Limits
 
 - 20 seconds per service, including index and replays. Maximum 64 KiB per
-  index and 512 bytes per replay. At most eight newest distinct captures per
+  index and 4096 bytes per JSON replay (512 for v1). At most eight newest distinct captures per
   archive; `truncated: true` indicates additional entries. Do not infer a
   complete history from a truncated or partial answer.
 - Successful results are cached for five minutes per service, location, domain,
